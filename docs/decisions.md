@@ -134,12 +134,12 @@ Format: see ../CLAUDE.md. Entries numbered D-01, D-02, ...
   - The model description and README must say plainly: *this is the net change in balance over the staging window, not the address's true on-chain balance; values can be negative when coins received before the window are spent inside it.*
   - Naming: make the window semantics clear in the column (e.g. `net_balance_change_satoshis`) or in the column description. **Settle when building.**
   - Include window metadata (window start/end) so consumers can see the period.
-  - Addresses are taken from the `addresses` array (`UNNEST`). Multisig outputs can list several addresses for one value. How to attribute value to each address is a detail to settle when building and document.
+  - Addresses are taken from the `addresses` array (`UNNEST`). Checked 2026-12-07 for Feb–May 2024: **0 of 24.5M outputs** have more than one address or none, so value attribution is unambiguous in this window. A dbt test asserts this stays true (if it ever fails, the attribution rule needs deciding).
   - Production answer: option C (incremental all-time balance).
 - **Likely interview question:** "Is your 'current balance' actually the current balance?" Key points: no, it's the net flow over the 3-month window; it can be negative; I chose it deliberately because a true balance needs full history (147 GB a run, shown by dry run) and the brief's lineage and cost note point to the windowed reading; in production I'd build an incremental all-time balance.
 
 ## D-07: Coinbase exclusion = any address in the inputs or outputs of an `is_coinbase` transaction within the window
-- **Status:** accepted (2026-12-07). The input-side assumption is to be checked with one query once the project exists.
+- **Status:** accepted (2026-12-07). Input-side assumption **verified** 2026-12-07: 0 input addresses across 15,000 coinbase transactions in the window.
 - **Requirement:** B3 "excludes addresses that had at least one transaction on Coinbase"
 - **Context:**
   - Coinbase transactions (`is_coinbase = true`) are the first transaction in each block and create new coins as the miner's reward. They spend no earlier outputs, so the addresses involved are expected to be the outputs' recipients (miners / pools).
@@ -155,7 +155,7 @@ Format: see ../CLAUDE.md. Entries numbered D-01, D-02, ...
 - **Consequences / risks:**
   - A miner rewarded only *before* the window is not excluded. Documented as a known limitation.
   - Implement as an anti-join (`NOT EXISTS` / `LEFT JOIN … WHERE NULL`) against a set of coinbase addresses, not `NOT IN` (which returns no rows at all if the subquery contains a NULL).
-  - Check once the project exists: count the addresses on the input side of coinbase transactions (expected 0) and record the result here.
+  - Verified (2026-12-07, Feb–May 2024): 15,000 coinbase transactions, **0** input addresses. Checking inputs stays in the SQL as a cheap safeguard.
 - **Likely interview question:** "What's a coinbase transaction, and how did you decide which addresses to exclude?" Key points: it's the block-reward transaction that creates new coins and has no real inputs; recipients are miners; I excluded any address on either side of one within the window; I chose the window for consistency and cost, and accepted that earlier-only miners slip through.
 
 ## D-08: Terraform structure: one root module with raw resources, files split by topic
@@ -214,3 +214,79 @@ Format: see ../CLAUDE.md. Entries numbered D-01, D-02, ...
 - **Alternatives:** a dedicated bootstrap service account (needs an existing project and a key, so the same chicken-and-egg problem); an organisation landing zone with a seed project (Google's example foundation "0-bootstrap") — the right answer at scale.
 - **Consequences / risks:** The very first apply always needs a human identity with project-creator and billing rights. Every later change can go through CI with a dedicated identity. The incident shows why `deletion_policy = "PREVENT"` matters: a tainted project would otherwise have been destroyed and recreated.
 - **Likely interview question:** "Who ran the first apply, and with what permissions?" / "What went wrong?" Key points: my user, through ADC, because something has to exist first; billing quota failure → untaint instead of recreating → in-place update; then migrated state.
+
+## D-12: dbt v1 (dbt-core 1.12.8 + dbt-bigquery 1.12.5), pinned exactly
+- **Status:** accepted (2026-12-07)
+- **Requirement:** "Data transformations with dbt-core"; C3 "Install dbt and its dependencies"
+- **Context (checked 2026-12-07):** dbt's docs say a new install now gets **dbt v2** (the engine formerly called Fusion) by default; dbt v1 (dbt Core) stays fully supported but new features land only in v2. The open-source part of v2 is Apache 2.0, and the full v2 adds proprietary features under dbt's own licence. PyPI's `dbt-core` tops out at 1.12.8. An unpinned `pip install dbt-bigquery` installed **dbt-core 1.13.0b1, a beta** that nobody chose.
+- **Options considered:**
+  - **A. dbt v1, pinned exactly.** Pros: exactly what the brief names; Apache 2.0; mature, with stable adapters, packages and docs; pip install. Cons: older engine, no new features.
+  - **B. dbt v2 (Fusion).** Pros: faster, newer, default for new projects. Cons: not "dbt-core"; partly proprietary (conflicts with the open-source theme); newer, so less proven.
+  - **C. dbt v2, open-source runtime only.** Pros: newer engine, Apache 2.0. Cons: not what the brief names; less established; licensing split to explain.
+- **Decision:** A. `requirements.txt` pins `dbt-core==1.12.8` and `dbt-bigquery==1.12.5`.
+- **Why (Gavin's reasoning):** It's what the brief asked for, and pinning exactly avoids installing versions that may not be compatible. The unpinned install pulled in a beta.
+- **Why not the others:** B / C: depart from the brief's "dbt-core" and bring licensing questions, with no benefit for two models.
+- **Consequences / risks:** Upgrades become deliberate (edit the pin, run CI). Production next step: a lock file covering all dependencies (e.g. `pip-compile` / `uv lock`), since only the top-level packages are pinned here. Evaluate v2 in a real project after checking its licence and package support.
+- **Likely interview question:** "Why not dbt v2?" Key points: aware of it; the brief said dbt-core; v1 is supported and fully open source; I'd evaluate v2 for a real project. "Why exact pins?" The unpinned install pulled a beta; pins make laptop and CI reproducible.
+
+## D-13: Window = exactly 3 calendar months back from the newest transaction, plus a partition filter for pruning
+- **Status:** accepted (2026-12-07). Refines D-05.
+- **Requirement:** B1 "only selects the last three months of data"
+- **Context (checked 2026-12-07):** newest partition `2024-05-01`, newest transaction **2024-05-13 23:57:05 UTC**. The table is partitioned on `block_timestamp_month`; a filter on `block_timestamp` alone selects the right rows but skips no partitions.
+- **Options considered:**
+  - **A. Whole months by partition (newest + 2 before).** Pros: simplest; pruned. Cons: ~2.4 months here; depends on where in the month the data ends.
+  - **B. `block_timestamp >= max_ts − 3 months` plus `block_timestamp_month >= DATE_TRUNC(that, MONTH)`.** Pros: exactly 3 months; pruned; self-adjusting. Cons: two lookups at run time; two filters to explain.
+  - **C. Last 90 days (+ partition filter).** Pros: simpler arithmetic. Cons: 90 days ≠ 3 months.
+  - **D. Three most recent complete months.** Pros: clean reporting periods. Cons: drops the newest data.
+- **Decision:** B. For the current data: `block_timestamp >= 2024-02-13 23:57:05` and `block_timestamp_month >= 2024-02-01`.
+- **Why (Gavin's reasoning):** It gives exactly 3 months, and it moves forward if new data is added. The partition filter is what cuts the cost.
+- **Why not the others:** A: not 3 months. C: approximates. D: discards the latest data.
+- **Consequences / risks:**
+  - Macro does two cheap lookups at run time: (1) newest `partition_id` from `INFORMATION_SCHEMA.PARTITIONS` (10 MB); (2) `MAX(block_timestamp)` within **that one partition only** (a few MB). Both results are written into the model as constants.
+  - Partition filter: skips whole partitions **before** reading (cost). Timestamp filter: removes the extra rows from the first included month (accuracy).
+  - The `--vars` override from D-05 pins the end timestamp for reproducible runs.
+- **Likely interview question:** "Why two date filters?" Key points: the partition filter is for cost, because BigQuery skips whole months before reading, and only filters on the partition column with a constant do that; the timestamp filter is for accuracy, cutting to exactly 3 months.
+
+## D-14: Staging keeps the source shape (one row per transaction), with only the columns the mart needs
+- **Status:** accepted (2026-12-07)
+- **Requirement:** B1 (staging table); B2 (the mart builds on it)
+- **Context:** In the source, each row is one transaction, with `inputs` / `outputs` as nested repeated fields. The mart needs one row per address, so those lists must be unnested somewhere. dbt convention: staging mirrors its source (one row per source row, light cleanup); intermediate models reshape; marts hold the business result. BigQuery stores each column, including nested fields, separately and bills only for the columns a query reads (3.8 GB for the needed fields vs 20 GB `SELECT *`, from dry runs).
+- **Options considered:**
+  - **A. Source shape, only needed columns; the mart unnests.** Pros: dbt convention; ~4 GB; reusable. Cons: the mart SQL does the unnesting.
+  - **B. Flatten in staging (one row per address movement).** Pros: trivial mart. Cons: staging no longer mirrors the source (really an intermediate model); not reusable at transaction level.
+  - **C. All columns (`SELECT *`).** Pros: most reusable. Cons: 20 GB per run; stores unused columns.
+  - **D. A + a third model `int_address_movements` (view).** Pros: textbook layering. Cons: three models where the brief asks for two.
+- **Decision:** A. Columns: `transaction_hash`, `block_timestamp`, `block_timestamp_month`, `is_coinbase`, `inputs` and `outputs` reduced to `addresses` + `value`. The unnesting happens in a clearly named CTE (`address_movements`) in the mart.
+- **Why (Gavin's reasoning):** It follows dbt convention and keeps it cheap: it only reads what we need.
+- **Why not the others:** B: wrong layer for reshaping. C: 5× the cost for unused columns. D: an extra model the brief doesn't ask for (the growth path).
+- **Consequences / risks:** Adding a new mart that needs other columns means adding them to staging (a small change, and the cost is visible). D is the refactor as the project grows.
+- **Likely interview question:** "Why didn't you flatten in staging?" Key points: staging mirrors the source's grain; reshaping belongs downstream; I kept only the needed nested fields, so column storage means we read ~4 GB, not 20.
+
+## D-15: Honest naming: the mart reports `net_balance_change_satoshis`, with the window carried in the data
+- **Status:** accepted (2026-12-07). Settles the naming left open in D-06.
+- **Requirement:** B2 "gives the current balance for all addresses"
+- **Context:** D-06: the mart is the net flow over the 3-month window, not a true balance, and can be negative. The brief says "current balance".
+- **Options considered:**
+  - **A. The brief's wording (`balance_satoshis`) + a caveat in the description.** Pros: matches the brief literally. Cons: the name misdescribes the data; readers who skip the docs are misled.
+  - **B. Honest names:** `net_balance_change_satoshis` / `_bch`, `received_satoshis`, `sent_satoshis`, `window_start` / `window_end`. Pros: can't be misread; the window travels with the data; received / sent make the net figure checkable. Cons: one README sentence to map it back to the brief.
+  - **C. Both names.** Pros: covers both readings. Cons: two names for one number; looks indecisive.
+- **Decision:** B. Model `address_balances` in `marts`.
+- **Why (Gavin's reasoning):** It's clear and honest. Under A, someone who skips the docs would take the figure as an all-time balance when it only covers three months.
+- **Why not the others:** A: misleading. C: confusing.
+- **Consequences / risks:** The README states: *"current balance" is delivered as the net balance change over the 3-month window; see D-06 for why.* A negative value reads correctly as "spent more than received in the window" (under A it would look like broken data, because a real balance can't be negative).
+- **Likely interview question:** "The brief asked for the current balance. Why isn't there a `balance` column?" Key points: a true balance needs full history (147 GB a run); the windowed figure is a net change, so I named it that; the data can't be misread.
+
+## D-16: Workflows run `dbt build` (run + test in dependency order), in both CI and deploy
+- **Status:** accepted (2026-12-07)
+- **Requirement:** C4 "Run dbt run to execute the dbt models"; the requirement for "a high focus on DataOps"
+- **Context:** `dbt run` builds models; `dbt test` runs tests; `dbt build` does both in dependency order (build staging → test staging → only then build the mart). The project has 8 tests (unique/not_null, one address per input/output, no coinbase addresses in the mart).
+- **Options considered:**
+  - **A. `dbt run` only.** Pros: literal. Cons: tests never run in CI.
+  - **B. `dbt run` then `dbt test`.** Pros: literal + tests. Cons: bad staging data is built into the mart before tests catch it.
+  - **C. `dbt build`.** Pros: tests are a gate (a failed staging test stops the mart); one step; dbt's recommended CI command. Cons: not the brief's literal words.
+  - **D. `build` in CI, `run` in deploy.** Cons: production less protected than CI.
+- **Decision:** C in both `ci.yml` and `deploy.yml`.
+- **Why (Gavin's reasoning):** It does everything the brief asks for, with extra checks before the final models are touched. Under B, duplicates created in staging would be built into the mart and only then reported; under C the failing test stops the mart from being built.
+- **Why not the others:** A: no tests. B: tests come too late. D: weaker protection exactly where it matters most.
+- **Consequences / risks:** README states that `build` = `run` + `test`, in order. A failing test fails the PR check. Note: in deploy, a failed staging test still leaves the *new* staging table in place (dbt replaces each table as it runs); the mart keeps its previous version. Fully atomic deploys would need e.g. building to a separate dataset and swapping, or dbt's write-audit-publish pattern; out of scope.
+- **Likely interview question:** "The brief said `dbt run`. Why `build`?" Key points: `build` includes `run`; it adds tests as a gate in dependency order, so bad staging data never reaches the mart.
