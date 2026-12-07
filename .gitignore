@@ -1,0 +1,15 @@
+# Terraform working directory (providers, modules)
+.terraform/
+
+# State files: kept in GCS after bootstrap (D-02); never committed
+*.tfstate
+*.tfstate.*
+
+# Real variable values (billing account ID)
+terraform.tfvars
+*.auto.tfvars
+
+# Crash logs and plan files
+crash.log
+crash.*.log
+*.tfplan
